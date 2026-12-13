@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+umask 077
+mkdir -p "$root/.local"
+chmod 700 "$root/.local"
+if ! command -v pg_config >/dev/null; then
+  printf 'Install PostgreSQL with pgvector, or set DATABASE_URL to an existing pgvector database.\n' >&2
+  exit 1
+fi
+pg_bin=$(pg_config --bindir)
+pg_data="$root/.local/postgres"
+port=${PG_PORT:-55473}
+if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1024 || port > 65535 )); then
+  printf 'PG_PORT must be a local port between 1024 and 65535.\n' >&2
+  exit 1
+fi
+case "${1:-}" in
+  start)
+    if [[ ! -f "$(pg_config --sharedir)/extension/vector.control" ]]; then
+      printf 'pgvector is missing from this PostgreSQL installation. Install it or set DATABASE_URL.\n' >&2
+      exit 1
+    fi
+    [[ -s "$root/.local/db-password" ]] || openssl rand -hex 24 > "$root/.local/db-password"
+    if [[ ! -s "$pg_data/PG_VERSION" ]]; then
+      "$pg_bin/initdb" --pgdata="$pg_data" --username=present --pwfile="$root/.local/db-password" \
+        --auth=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
+    fi
+    if ! "$pg_bin/pg_ctl" -D "$pg_data" status >/dev/null 2>&1; then
+      "$pg_bin/pg_ctl" -D "$pg_data" -l "$root/.local/postgres.log" \
+        -o "-h 127.0.0.1 -k '' -p $port" -w start >/dev/null
+    fi
+    PGPASSWORD=$(cat "$root/.local/db-password") "$pg_bin/psql" -X -qAt \
+      -h 127.0.0.1 -p "$port" -U present -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 'CREATE DATABASE present' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'present')\gexec
+SQL
+    ;;
+  stop)
+    if "$pg_bin/pg_ctl" -D "$pg_data" status >/dev/null 2>&1; then
+      "$pg_bin/pg_ctl" -D "$pg_data" -m fast -w stop
+    fi
+    ;;
+  *) printf 'Usage: ./scripts/db start|stop\n' >&2; exit 1 ;;
+esac

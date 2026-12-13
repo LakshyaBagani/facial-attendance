@@ -1,0 +1,62 @@
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS people (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    reference text UNIQUE NOT NULL,
+    name text NOT NULL,
+    active boolean NOT NULL DEFAULT true,
+    face_enabled boolean NOT NULL DEFAULT false,
+    enrollment_version integer NOT NULL DEFAULT 1,
+    enrolled_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS face_templates (
+    person_id bigint NOT NULL REFERENCES people(id),
+    sample smallint NOT NULL CHECK (sample BETWEEN 1 AND 3),
+    model text NOT NULL,
+    embedding vector(128) NOT NULL,
+    PRIMARY KEY (person_id, sample)
+);
+ALTER TABLE people ADD COLUMN IF NOT EXISTS face_enabled boolean;
+UPDATE people p SET face_enabled = EXISTS (SELECT 1 FROM face_templates t WHERE t.person_id = p.id)
+    WHERE p.face_enabled IS NULL;
+ALTER TABLE people ALTER COLUMN face_enabled SET DEFAULT false;
+ALTER TABLE people ALTER COLUMN face_enabled SET NOT NULL;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    closed_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_session ON sessions ((true)) WHERE closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS session_roster (
+    session_id bigint NOT NULL REFERENCES sessions(id),
+    person_id bigint NOT NULL REFERENCES people(id),
+    PRIMARY KEY (session_id, person_id)
+);
+CREATE TABLE IF NOT EXISTS attendance (
+    session_id bigint NOT NULL,
+    person_id bigint NOT NULL,
+    marked_at timestamptz NOT NULL DEFAULT now(),
+    method text NOT NULL CHECK (method IN ('face', 'staff')),
+    voided_at timestamptz,
+    PRIMARY KEY (session_id, person_id),
+    FOREIGN KEY (session_id, person_id) REFERENCES session_roster(session_id, person_id)
+);
+CREATE TABLE IF NOT EXISTS attendance_audit (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id bigint NOT NULL,
+    person_id bigint NOT NULL,
+    action text NOT NULL CHECK (action IN ('mark', 'void')),
+    reason text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (session_id, person_id) REFERENCES attendance(session_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS attendance_audit_session ON attendance_audit (session_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS access_sessions (
+    token_hash bytea PRIMARY KEY,
+    role text NOT NULL CHECK (role IN ('staff', 'kiosk')),
+    expires_at timestamptz NOT NULL
+);

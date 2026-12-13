@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ! -s "$root/.local/models/yunet.onnx" || ! -s "$root/.local/models/sface.onnx" || ! -d "$root/web/node_modules" ]]; then
+  printf 'Run ./scripts/setup first.\n' >&2
+  exit 1
+fi
+export ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+export ADMIN_PASSWORD=${ADMIN_PASSWORD:-$(cat "$root/.local/admin-password")}
+export YUNET_MODEL=${YUNET_MODEL:-"$root/.local/models/yunet.onnx"}
+export SFACE_MODEL=${SFACE_MODEL:-"$root/.local/models/sface.onnx"}
+api_port=${API_PORT:-8080}
+web_port=${WEB_PORT:-3000}
+export API_ADDR="127.0.0.1:$api_port"
+export API_URL="http://$API_ADDR"
+export APP_ORIGIN=${APP_ORIGIN:-"http://localhost:$web_port"}
+export NEXT_TELEMETRY_DISABLED=1
+
+if [[ -z "${ORT_LIBRARY:-}" ]]; then
+  module=$(cd "$root/backend" && go list -m -f '{{.Dir}}' github.com/yalue/onnxruntime_go)
+  case "$(go env GOOS)/$(go env GOARCH)" in
+    darwin/arm64) export ORT_LIBRARY="$module/test_data/onnxruntime_arm64.dylib" ;;
+    linux/arm64) export ORT_LIBRARY="$module/test_data/onnxruntime_arm64.so" ;;
+    *) printf 'Set ORT_LIBRARY to a compatible ONNX Runtime 1.31 shared library.\n' >&2; exit 1 ;;
+  esac
+fi
+if [[ ! -r "$ORT_LIBRARY" ]]; then
+  printf 'Unable to read the ONNX Runtime library. Run setup again or set ORT_LIBRARY.\n' >&2
+  exit 1
+fi
+
+if [[ -z "${DATABASE_URL:-}" ]]; then
+  "$root/scripts/db" start
+  db_password=$(cat "$root/.local/db-password")
+  export DATABASE_URL="postgresql://present:$db_password@127.0.0.1:${PG_PORT:-55473}/present?sslmode=disable"
+fi
+
+(cd "$root/backend" && go build -o "$root/.local/present" ./cmd/present)
+"$root/.local/present" &
+api_pid=$!
+web_pid=""
+cleanup() {
+  [[ -z "$web_pid" ]] || kill "$web_pid" 2>/dev/null || true
+  kill "$api_pid" 2>/dev/null || true
+  [[ -z "$web_pid" ]] || wait "$web_pid" 2>/dev/null || true
+  wait "$api_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+for ((attempt=0; attempt<100; attempt++)); do
+  if curl -fsS "$API_URL/api/health" >/dev/null 2>&1; then break; fi
+  if ! kill -0 "$api_pid" 2>/dev/null; then wait "$api_pid"; exit 1; fi
+  sleep 0.2
+done
+if ! curl -fsS "$API_URL/api/health" >/dev/null; then
+  printf 'The Go API did not become ready.\n' >&2
+  exit 1
+fi
+printf 'Open %s\nAdmin ID: %s\nPassword file: %s/.local/admin-password\n' "$APP_ORIGIN" "$ADMIN_USERNAME" "$root"
+(cd "$root/web" && exec node node_modules/next/dist/bin/next dev --hostname localhost --port "$web_port") &
+web_pid=$!
+while kill -0 "$api_pid" 2>/dev/null && kill -0 "$web_pid" 2>/dev/null; do sleep 1; done
+if ! kill -0 "$api_pid" 2>/dev/null; then wait "$api_pid"; else wait "$web_pid"; fi

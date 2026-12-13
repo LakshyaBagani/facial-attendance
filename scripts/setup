@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+umask 077
+mkdir -p "$root/.local/models"
+chmod 700 "$root/.local"
+if [[ ! -s "$root/.local/admin-password" ]]; then
+  openssl rand -base64 24 > "$root/.local/admin-password"
+fi
+zoo="https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models"
+download_model() {
+  local url="$1" destination="$2" sha="$3" temporary
+  if [[ -s "$destination" ]] && echo "$sha  $destination" | shasum -a 256 --check --status; then
+    return
+  fi
+  temporary="$destination.download"
+  curl --fail --silent --show-error --location --retry 2 "$url" -o "$temporary"
+  echo "$sha  $temporary" | shasum -a 256 --check
+  mv "$temporary" "$destination"
+}
+download_model "$zoo/face_detection_yunet/face_detection_yunet_2026may.onnx" "$root/.local/models/yunet.onnx" \
+  "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0"
+download_model "$zoo/face_recognition_sface/face_recognition_sface_2021dec.onnx" "$root/.local/models/sface.onnx" \
+  "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+(cd "$root/backend" && go mod download)
+npm --prefix "$root/web" ci --no-fund
+printf 'Setup complete. Run ./scripts/dev.\n'
