@@ -4,6 +4,8 @@ Face-only attendance for a supervised kiosk. Staff enroll people, start a class 
 
 The Next.js app handles the camera and staff workspace. The Go API runs YuNet and SFace locally with ONNX Runtime. PostgreSQL and pgvector compare 128-dimensional face embeddings with exact cosine search over the active roster.
 
+**Live demo:** [facial-attendance-two.vercel.app](https://facial-attendance-two.vercel.app). The API runs on Render's free plan, so the first request after a quiet period can take about a minute.
+
 ## Run locally
 
 You need Go 1.26 or newer with CGO and a C compiler, Node.js 20.9 or newer, and PostgreSQL with pgvector. The launcher can use the shared library bundled with the Go ONNX wrapper on Apple Silicon and Linux ARM64. On other supported systems, set `ORT_LIBRARY` to the absolute path of an ONNX Runtime 1.31 shared library for your architecture.
