@@ -1,25 +1,30 @@
 "use client";
 
-import {
-  ArrowDownToLine, ArrowRight, CalendarDays, Camera, Check, ChevronRight, ClipboardList, Clock3,
-  LayoutDashboard, LogOut, Plus, ScanFace, Search, Settings2, Trash2, UserRoundPlus, UsersRound,
-} from "lucide-react";
+import { Banknote, CalendarDays, Check, Clock3, LayoutDashboard, LogOut, Plus, ScanFace, UserRoundPlus, UsersRound } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { APIError, api, explain, formatDate, formatTime, type AttendanceRow, type Person, type Report, type Role, type Session } from "./api";
-import { Brand, ErrorText, Initials, Modal, SignIn } from "./components";
-import { ConfirmForm, CorrectionForm, EnrollmentForm, ManualPersonForm, SessionForm } from "./forms";
+import { APIError, api, configure, currentMonth, explain, shiftMonth, toWall, type Person, type Report, type Role, type Session } from "./api";
+import { Brand, ErrorText, Modal, MonthPicker, SignIn } from "./components";
+import { CloseForm, ConfirmForm, EmployeeForm, FaceForm, SessionForm, ShiftForm } from "./forms";
+import { Attendance } from "./views/attendance";
+import { Employees } from "./views/employees";
+import { Hours } from "./views/hours";
+import { EmployeeMonthPage, useMonth } from "./views/month";
+import { Overview } from "./views/overview";
+import { Payments } from "./views/payments";
 
-type View = "Overview" | "People" | "Sessions";
+type View = "Overview" | "Employees" | "Attendance" | "Hours" | "Payments";
 type Dialog =
-  | { kind: "enroll" | "start" | "manual" }
-  | { kind: "close"; session: Session }
-  | { kind: "unenroll"; person: Person }
-  | { kind: "correct"; session: number; row: AttendanceRow };
+  | { kind: "add" | "start" }
+  | { kind: "edit" | "face" | "unenroll" | "delete"; person: Person }
+  | { kind: "close" | "delete-session"; session: Session }
+  | { kind: "shift"; session: number; person: number };
 
 const sections = [
   { label: "Overview", icon: LayoutDashboard },
-  { label: "People", icon: UsersRound },
-  { label: "Sessions", icon: CalendarDays },
+  { label: "Employees", icon: UsersRound },
+  { label: "Attendance", icon: CalendarDays },
+  { label: "Hours", icon: Clock3 },
+  { label: "Payments", icon: Banknote },
 ] as const;
 
 export default function Home() {
@@ -48,13 +53,28 @@ export default function Home() {
 }
 
 function Workspace({ onExpired }: { onExpired: () => void }) {
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api<{ timezone: string; currency: string }>("/settings").then(settings => {
+      configure(settings);
+      setReady(true);
+    }).catch(error => setError(explain(error)));
+  }, []);
+  if (!ready) return <main className="center-screen"><Brand />{error ? <ErrorText message={error} /> : <p className="muted" role="status">Loading workspace…</p>}</main>;
+  return <Dashboard onExpired={onExpired} />;
+}
+
+function Dashboard({ onExpired }: { onExpired: () => void }) {
   const [view, setView] = useState<View>("Overview");
   const [people, setPeople] = useState<Person[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [report, setReport] = useState<Report | null>(null);
   const [selected, setSelected] = useState<number>();
+  const [month, setMonth] = useState(currentMonth);
+  const [week, setWeek] = useState<number>();
+  const [opened, setOpened] = useState<number>();
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [filter, setFilter] = useState("");
   const [version, setVersion] = useState(0);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -63,8 +83,13 @@ function Workspace({ onExpired }: { onExpired: () => void }) {
 
   const active = sessions.find(session => session.closedAt === null);
   const members = people.filter(person => person.active);
-  const current = view === "Sessions" && selected ? selected : (active ?? sessions[0])?.id;
+  const past = view === "Attendance" ? sessions.find(session => session.id === selected && session.closedAt) : undefined;
+  const current = (past ?? active ?? (view === "Attendance" ? undefined : sessions[0]))?.id;
   const shown = report?.session.id === current ? report : null;
+  const monthly = view === "Hours" || view === "Payments";
+  const thisMonth = useMonth(monthly ? month : currentMonth(), version, onExpired);
+  const lastMonth = useMonth(shiftMonth(currentMonth(), -1), version, onExpired);
+  const employee = monthly ? thisMonth.data?.employees.find(item => item.person.id === opened) : undefined;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -95,7 +120,7 @@ function Workspace({ onExpired }: { onExpired: () => void }) {
   }, [version, onExpired]);
 
   useEffect(() => {
-    if (!current || view === "People") return;
+    if (!current || (view !== "Overview" && view !== "Attendance")) return;
     const controller = new AbortController();
     let inFlight = false;
     async function load() {
@@ -150,151 +175,107 @@ function Workspace({ onExpired }: { onExpired: () => void }) {
     }
   }
 
-  const date = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "long", day: "numeric" }).format(new Date());
-  const navAction = active
-    ? <button className="button primary" onClick={openKiosk} disabled={launching}><ScanFace size={17} /> {launching ? "Opening…" : "Open kiosk"}</button>
-    : <button className="button primary" onClick={() => setDialog({ kind: members.length ? "start" : "enroll" })} disabled={!loaded}>
-        <Plus size={17} /> {members.length ? "New session" : "Enroll person"}
-      </button>;
+  function go(next: View, nextMonth?: string) {
+    setView(next);
+    setOpened(undefined);
+    setSelected(undefined);
+    setError("");
+    changeMonth(nextMonth ?? currentMonth());
+  }
+
+  function changeMonth(next: string) {
+    setMonth(next);
+    setWeek(undefined);
+  }
+
+  async function restore(person: Person) {
+    try {
+      await api("/people/" + person.id + "/restore", { method: "POST" });
+      complete(person.name + " restored. Add face photos so they can use the kiosk.");
+    } catch (error) {
+      setError(explain(error));
+    }
+  }
+
+  const date = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "long", day: "numeric", timeZone: "UTC" }).format(new Date(toWall(new Date()) + "Z"));
+  const close = () => setDialog(null);
 
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="sidebar-brand"><Brand /></div>
       <nav aria-label="Workspace">
-        {sections.map(({ label, icon: Icon }) => <button key={label} aria-current={view === label ? "page" : undefined} onClick={() => {
-          setView(label); setFilter(""); setError("");
-        }}><Icon size={18} /> <span>{label}</span></button>)}
+        {sections.map(({ label, icon: Icon }) => <button key={label} aria-current={view === label ? "page" : undefined} onClick={() => go(label)}><Icon size={18} /> <span>{label}</span></button>)}
       </nav>
-      <div className="sidebar-account"><div className="staff-avatar">S</div><span><strong>Staff</strong><small>Local workspace</small></span>
+      <div className="sidebar-account"><div className="staff-avatar">A</div><span><strong>Admin</strong><small>Signed in</small></span>
         <button className="icon-button" onClick={signOut} aria-label="Sign out"><LogOut size={17} /></button>
       </div>
     </aside>
     <main className="workspace">
       <div className="workspace-inner">
         <header className="page-heading">
-          <div><div className="page-date"><CalendarDays size={14} /> {date}</div><h1>{view === "Overview" ? "Attendance overview" : view}</h1></div>
-          {view === "People" ? <div className="button-group wrap-buttons">
-            <button className="button secondary" onClick={() => setDialog({ kind: "manual" })}>Add for staff check-in</button>
-            <button className="button primary" onClick={() => setDialog({ kind: "enroll" })}><UserRoundPlus size={17} /> Enroll person</button>
-          </div> : view === "Sessions" ? navAction : null}
+          <div><div className="page-date"><CalendarDays size={14} /> {date}</div><h1>{view}</h1></div>
+          {view === "Employees" && <button className="button primary" onClick={() => setDialog({ kind: "add" })}><UserRoundPlus size={17} /> Add employee</button>}
+          {view === "Attendance" && (active
+            ? <button className="button primary" onClick={openKiosk} disabled={launching}><ScanFace size={17} /> {launching ? "Opening…" : "Open kiosk"}</button>
+            : <button className="button primary" onClick={() => setDialog({ kind: members.length ? "start" : "add" })} disabled={!loaded}><Plus size={17} /> {members.length ? "New session" : "Add employee"}</button>)}
+          {monthly && <MonthPicker month={month} onChange={changeMonth} />}
         </header>
-        <ErrorText message={error} />
-        {!loaded && <div className="panel loading-panel" role="status">Loading workspace…</div>}
-        {loaded && view === "Overview" && <>
-          <section className="session-hero" aria-label="Current session">
-            <div className="hero-copy">
-              <span className="hero-state"><i />{active ? "Session live" : "Kiosk idle"}</span>
-              <h2>{active?.name ?? "Start an attendance session"}</h2>
-              <p>{active ? "The kiosk checks faces against this session’s roster." : members.length ? "Select a roster to open the face check-in kiosk." : "Enroll your first person to create a session roster."}</p>
-              <button className="button hero-button" onClick={active ? openKiosk : () => setDialog({ kind: members.length ? "start" : "enroll" })} disabled={launching}>
-                {active ? "Open kiosk" : members.length ? "Create session" : "Enroll a person"} <ArrowRight size={16} />
-              </button>
-            </div>
-            <div className="hero-art" aria-hidden="true"><div className="hero-ring ring-one" /><div className="hero-ring ring-two" /><div className="hero-ring ring-three" /><ScanFace size={104} strokeWidth={1.3} /></div>
-          </section>
-          <section className="stat-grid" aria-label="Attendance summary">
-            <Stat title="People in directory" value={members.length}><UsersRound size={18} /></Stat>
-            <Stat title="Checked in" value={active ? (shown?.session.present ?? active.present) : "—"}><Check size={19} /></Stat>
-            <Stat title="Awaiting check-in" value={active ? active.expected - (shown?.session.present ?? active.present) : "—"}><Clock3 size={18} /></Stat>
-          </section>
-          <section className="panel">
-            <div className="panel-heading"><div><h2>{active ? "Live attendance" : "Latest attendance"}</h2>{shown && <p>{shown.session.name} · {formatDate(shown.session.startedAt)}</p>}</div>
-              {shown && <button className="button quiet" onClick={() => { setSelected(shown.session.id); setView("Sessions"); }}>View session <ChevronRight size={16} /></button>}
-            </div>
-            {shown ? <AttendanceTable report={shown} onCorrect={row => setDialog({ kind: "correct", session: shown.session.id, row })} limit={6} /> :
-              <Empty title="No attendance yet" text="Check-ins will appear here once you start a session." icon={<ClipboardList size={24} />} />}
-          </section>
-        </>}
-        {loaded && view === "People" && <section className="panel">
-          <div className="panel-heading"><div><h2>People directory</h2><p>{members.length} people</p></div>
-            <label className="search-field"><Search size={17} /><input aria-label="Search people" placeholder="Search name or ID" value={filter} onChange={event => setFilter(event.target.value)} /></label>
-          </div>
-          {people.length > 0 ? <div className="table-scroll"><table>
-            <thead><tr><th>Name</th><th>ID</th><th>Enrollment</th><th><span className="sr-only">Actions</span></th></tr></thead>
-            <tbody>{people.filter(person => (person.name + " " + person.reference).toLowerCase().includes(filter.trim().toLowerCase())).map(person => <tr key={person.id}>
-              <td><div className="person-cell"><Initials name={person.name} /><strong>{person.name}</strong></div></td>
-              <td className="monotext">{person.reference}</td><td><span className={"pill " + (person.faceEnabled ? "positive" : "neutral")}>{person.faceEnabled ? "Face enabled" : person.active ? "Staff check-in" : "Inactive"}</span></td>
-              <td className="row-actions">{person.faceEnabled && <button className="icon-button" aria-label={"Remove enrollment for " + person.name} title="Remove biometric enrollment" onClick={() => setDialog({ kind: "unenroll", person })}><Trash2 size={17} /></button>}</td>
-            </tr>)}</tbody>
-          </table>{filter && !people.some(person => (person.name + " " + person.reference).toLowerCase().includes(filter.trim().toLowerCase())) &&
-            <Empty title="No matches" text="Search by a different name or ID." icon={<Search size={23} />} />}</div> :
-            <Empty title="Your directory is empty" text="Enroll a person to add them to a session roster." icon={<UsersRound size={25} />} />}
-        </section>}
-        {loaded && view === "Sessions" && <div className="sessions-layout">
-          <section className="panel session-list">
-            <div className="panel-heading"><h2>Session history</h2></div>
-            {sessions.length ? <div className="session-options">
-              {sessions.map(session => <button key={session.id} className={session.id === current ? "selected" : ""} onClick={() => setSelected(session.id)}>
-                <span><strong>{session.name}</strong><small>{formatDate(session.startedAt)} · {session.present}/{session.expected} present</small></span>
-                {session.closedAt ? <ChevronRight size={16} /> : <span className="pill positive">Live</span>}
-              </button>)}
-            </div> : <Empty title="No sessions yet" text="Start a session to collect attendance." icon={<CalendarDays size={24} />} />}
-          </section>
-          {shown && <section className="panel session-detail">
-            <div className="panel-heading session-detail-head">
-              <div><h2>{shown.session.name}</h2><p>{shown.session.present} of {shown.session.expected} present · {shown.session.closedAt ? "Closed" : "In progress"}</p></div>
-              <div className="button-group">
-                <a className="button secondary" href={"/api/sessions/" + shown.session.id + "/csv"}><ArrowDownToLine size={16} /> CSV</a>
-                {!shown.session.closedAt && <button className="button quiet" onClick={() => setDialog({ kind: "close", session: shown.session })}>Close session</button>}
-              </div>
-            </div>
-            <AttendanceTable report={shown} onCorrect={row => setDialog({ kind: "correct", session: shown.session.id, row })} />
-            {shown.audit.length > 0 && <details className="audit"><summary>Correction history ({shown.audit.length})</summary>
-              <ul>{shown.audit.map((item, index) => <li key={item.recordedAt + index}>
-                <strong>{item.name}</strong> · {item.action === "mark" ? "Marked present" : "Check-in removed"}<time>{formatDate(item.recordedAt)} at {formatTime(item.recordedAt)}</time><p>{item.reason}</p>
-              </li>)}</ul>
-            </details>}
-          </section>}
-        </div>}
+        <ErrorText message={error || thisMonth.error} />
+        {(!loaded || (monthly && !thisMonth.data && !thisMonth.error)) && <div className="panel loading-panel" role="status">Loading…</div>}
+        {loaded && view === "Overview" && <Overview active={active} people={members} report={shown} month={thisMonth.data} previous={lastMonth.data} launching={launching}
+          onKiosk={openKiosk} onStart={() => setDialog({ kind: "start" })} onAdd={() => setDialog({ kind: "add" })} onGo={go}
+          onEdit={row => shown && setDialog({ kind: "shift", session: shown.session.id, person: row.personId })}
+          onSession={id => { go("Attendance"); setSelected(id); }} />}
+        {loaded && view === "Employees" && <Employees people={people} onRestore={restore} onEdit={person => setDialog({ kind: "edit", person })}
+          onFace={person => setDialog({ kind: "face", person })} onDelete={person => setDialog({ kind: "delete", person })} />}
+        {loaded && view === "Attendance" && <Attendance sessions={sessions} report={shown} opened={past} onOpen={setSelected}
+          onEdit={row => shown && setDialog({ kind: "shift", session: shown.session.id, person: row.personId })}
+          onClose={session => setDialog({ kind: "close", session })} onDelete={session => setDialog({ kind: "delete-session", session })} />}
+        {loaded && thisMonth.data && employee && <EmployeeMonthPage data={thisMonth.data} employee={employee} onBack={() => setOpened(undefined)}
+          onEditPerson={person => setDialog({ kind: "edit", person })} onChanged={complete}
+          onEditShift={(shift, person) => setDialog({ kind: "shift", session: shift.sessionId, person: person.id })} />}
+        {loaded && thisMonth.data && !employee && view === "Hours" && <Hours data={thisMonth.data} week={week} onWeek={setWeek} onOpen={item => setOpened(item.person.id)} />}
+        {loaded && thisMonth.data && !employee && view === "Payments" && <Payments data={thisMonth.data} onOpen={item => setOpened(item.person.id)} onChanged={complete} />}
       </div>
     </main>
     {status && <div className="toast" role="status"><Check size={17} />{status}</div>}
-    {dialog?.kind === "enroll" && <Modal title="Enroll a person" onClose={() => setDialog(null)}>
-      <EnrollmentForm onDone={person => complete(person.name + " enrolled.")} />
+    {dialog?.kind === "add" && <Modal title="Add employee" wide onClose={close}>
+      <EmployeeForm onDone={person => complete(person.name + " added.")} />
     </Modal>}
-    {dialog?.kind === "manual" && <Modal title="Add for staff check-in" onClose={() => setDialog(null)}>
-      <ManualPersonForm onDone={person => complete(person.name + " added.")} />
+    {dialog?.kind === "edit" && <Modal title="Edit employee" wide onClose={close}>
+      <EmployeeForm person={dialog.person} onDone={person => complete(person.name + " saved.")} />
     </Modal>}
-    {dialog?.kind === "start" && <Modal title="Start a session" onClose={() => setDialog(null)}>
-      <SessionForm people={people} onDone={session => { setSelected(session.id); complete("Session started."); }} />
+    {dialog?.kind === "face" && <Modal title={"Face photos for " + dialog.person.name} onClose={close}>
+      <FaceForm person={dialog.person} onDone={() => complete("Face photos saved.")} />
+      {dialog.person.faceEnabled && <button className="button quiet danger-text remove-face" onClick={() => setDialog({ kind: "unenroll", person: dialog.person })}>Remove face data</button>}
     </Modal>}
-    {dialog?.kind === "close" && <Modal title="Close this session?" onClose={() => setDialog(null)}>
-      <ConfirmForm label="Close session" text="The kiosk will stop accepting check-ins for this roster. Staff can still correct the report." onSubmit={async () => {
-        await api("/sessions/" + dialog.session.id + "/close", { method: "POST" });
-        complete("Session closed.");
-      }} />
-    </Modal>}
-    {dialog?.kind === "unenroll" && <Modal title={"Remove " + dialog.person.name + "’s enrollment?"} onClose={() => setDialog(null)}>
-      <ConfirmForm label="Remove enrollment" danger text="This deletes the stored face templates. Staff can still check this person in." onSubmit={async () => {
+    {dialog?.kind === "unenroll" && <Modal title={"Remove " + dialog.person.name + "’s face data?"} onClose={close}>
+      <ConfirmForm label="Remove face data" danger text="They won't be able to use the kiosk. You can still enter their times yourself." onSubmit={async () => {
         await api("/people/" + dialog.person.id + "/biometrics", { method: "DELETE" });
-        complete("Enrollment removed.");
+        complete("Face data removed.");
       }} />
     </Modal>}
-    {dialog?.kind === "correct" && <Modal title={dialog.row.markedAt ? "Remove check-in" : "Mark present"} onClose={() => setDialog(null)}>
-      <CorrectionForm row={dialog.row} session={dialog.session} onDone={() => complete("Attendance corrected.")} />
+    {dialog?.kind === "delete" && <Modal title={"Delete " + dialog.person.name + "?"} onClose={close}>
+      <ConfirmForm label="Delete employee" danger text="They leave the directory and the kiosk, and their face data is erased for good. Past attendance and payments stay, so you can still pay them for work already done." onSubmit={async () => {
+        await api("/people/" + dialog.person.id, { method: "DELETE" });
+        complete(dialog.person.name + " deleted.");
+      }} />
+    </Modal>}
+    {dialog?.kind === "start" && <Modal title="Start a session" onClose={close}>
+      <SessionForm people={people} onDone={() => complete("Session started.")} />
+    </Modal>}
+    {dialog?.kind === "close" && <Modal title="Close this session?" onClose={close}>
+      <CloseForm session={dialog.session} onDone={() => { setSelected(undefined); complete("Session closed."); }} />
+    </Modal>}
+    {dialog?.kind === "delete-session" && <Modal title={"Delete " + dialog.session.name + "?"} onClose={close}>
+      <ConfirmForm label="Delete session" danger text={`This erases the attendance and hours of ${dialog.session.present} ${dialog.session.present === 1 ? "person" : "people"} for this session. It can't be undone.`} onSubmit={async () => {
+        await api("/sessions/" + dialog.session.id, { method: "DELETE" });
+        setSelected(undefined);
+        complete("Session deleted.");
+      }} />
+    </Modal>}
+    {dialog?.kind === "shift" && <Modal title="Edit times" onClose={close}>
+      <ShiftForm session={dialog.session} person={dialog.person} onDone={complete} />
     </Modal>}
   </div>;
-}
-
-function Stat({ title, value, children }: { title: string; value: number | string; children: React.ReactNode }) {
-  return <div className="stat-card"><span className="stat-icon">{children}</span><span className="stat-label">{title}</span><strong>{value}</strong></div>;
-}
-
-function Empty({ title, text, icon }: { title: string; text: string; icon: React.ReactNode }) {
-  return <div className="empty"><div className="empty-icon">{icon}</div><strong>{title}</strong><p>{text}</p></div>;
-}
-
-function AttendanceTable({ report, onCorrect, limit }: { report: Report; onCorrect: (row: AttendanceRow) => void; limit?: number }) {
-  return <div className="table-scroll"><table>
-    <thead><tr><th>Person</th><th>Status</th><th>Time</th><th>Method</th><th><span className="sr-only">Actions</span></th></tr></thead>
-    <tbody>{report.rows.slice(0, limit ?? report.rows.length).map(row => <tr key={row.personId}>
-      <td><div className="person-cell"><Initials name={row.name} /><span><strong>{row.name}</strong><small>{row.reference}</small></span></div></td>
-      <td><span className={"pill " + (row.markedAt ? "positive" : "neutral")}>
-        {row.markedAt ? "Present" : report.session.closedAt ? "Absent" : "Pending"}
-      </span></td>
-      <td className="monotext">{row.markedAt ? formatTime(row.markedAt) : "—"}</td>
-      <td>{row.method === "face" ? <span className="table-method"><Camera size={14} /> Face scan</span> : row.method === "staff" ? "Staff" : "—"}</td>
-      <td className="row-actions"><button className="icon-button" title="Correct attendance" aria-label={"Correct attendance for " + row.name} onClick={() => onCorrect(row)}><Settings2 size={17} /></button></td>
-    </tr>)}</tbody>
-  </table></div>;
 }

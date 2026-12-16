@@ -1,6 +1,6 @@
 # Present
 
-Face-only attendance for a supervised kiosk. Staff enroll people, start a class or shift with a selected roster, and open the kiosk. A successful scan records one check-in per person per session.
+Face attendance, working hours and salaries for a small team. The admin adds employees, starts a session for the day, and opens the kiosk. Employees scan their face to check in, take breaks and check out. The app turns those times into daily and monthly hours, and the hours into the salary to pay.
 
 The Next.js app handles the camera and staff workspace. The Go API runs YuNet and SFace locally with ONNX Runtime. PostgreSQL and pgvector compare 128-dimensional face embeddings with exact cosine search over the active roster.
 
@@ -21,11 +21,27 @@ To use another PostgreSQL database, set `DATABASE_URL` before starting the app. 
 
 Press Ctrl+C to stop Next.js and Go. Run `./scripts/db stop` to stop the local PostgreSQL instance. The database retains its data across restarts.
 
-## Check in
+## Daily use
 
-1. Sign in as the admin and enroll each person with three clear photos. Capture the front and slight angles using the webcam, or upload JPEG or PNG photos. Confirm the person has agreed to facial enrollment before saving. Use **Add for staff check-in** for people who will check in without a face scan.
-2. Start a session and select its roster. Open the kiosk and enable the camera. The kiosk starts scanning automatically. Opening it switches that browser from staff access to kiosk access. Use a separate browser profile if staff need to monitor attendance while the kiosk runs.
-3. Return to **Sessions** to close the session, download a CSV, or record a manual correction. Corrections require a reason and show up in the session history. Use **People** to remove a person's biometric templates.
+1. **Employees:** add each person's details, salary and three clear face photos. Photos can come from the webcam, a phone's front or back camera, or JPEG and PNG files. Confirm the person has agreed to facial enrollment before saving.
+2. **Overview:** start a session, choose who is working, and open the kiosk. The kiosk runs on your admin login, so **Back** returns to the dashboard without signing in again. Anyone at the kiosk can do the same and see salaries, so keep the kiosk supervised. Opening the kiosk keeps that browser signed in for 24 hours.
+3. **Kiosk:** the employee picks Check in, Start break, End break or Check out, then looks at the camera. The kiosk returns to Check in after each scan.
+4. **Attendance:** close the session at the end of the day. Anyone still checked in is checked out at the time you enter. Use the pencil to correct times. Each correction needs a reason and is kept in the session history.
+5. **Payments:** at month end, open an employee to see their days, hours and salary, then mark them as paid.
+
+Deleting an employee erases their face data and removes them from the directory. Past hours and payments stay. An employee who was never on a session is erased completely.
+
+## How hours and salaries are calculated
+
+- **Working time** is check-out minus check-in, minus breaks, using whole minutes as shown on the clock. A shift belongs to the day it started on. A shift without a check-out counts as zero until you add the time.
+- **Hourly pay** is the rate × all hours worked.
+- **Daily pay** is the rate × hours worked ÷ hours in a full day.
+- **Monthly pay** is the salary × hours worked ÷ (working days in the month × hours in a full day).
+- **Overtime** is time beyond a full day, for daily and monthly pay. It is paid at the employee's overtime rate, or not at all when no rate is set. A long day does not make up for a short one.
+
+Working days start as every day of the month except Sundays. Lower the number on the Payments page for holidays. Marking a month as paid stores the figures used, so later corrections show up as a difference and never change the record. A new pay rate applies to every month that is not yet marked as paid.
+
+The rules are in `backend/internal/payroll`. Run `go test ./...` in `backend` to check them.
 
 ## Configuration
 
@@ -37,11 +53,13 @@ Press Ctrl+C to stop Next.js and Go. Run `./scripts/db stop` to stop the local P
 | `WEB_PORT` | `3000` | Next.js port on localhost |
 | `ADMIN_USERNAME` | `admin` | Admin ID for staff sign-in |
 | `ADMIN_PASSWORD` | Generated during setup | Admin password, at least 12 characters |
+| `BUSINESS_TIMEZONE` | `Asia/Kolkata` | Decides which day and month a shift belongs to |
+| `CURRENCY` | `INR` | Three-letter currency code for salaries |
 | `MATCH_THRESHOLD` | `0.48` | Minimum cosine similarity for check-in |
 | `MATCH_MARGIN` | `0.06` | Minimum gap to the next distinct person |
 | `ORT_LIBRARY` | ARM64 library from the Go wrapper | Override the native runtime path |
 
-The match settings are pilot defaults. Measure false identifications and failures to identify on your camera and roster before using attendance records for decisions. First check-in feedback depends on camera quality, frame capture, model inference, search, and the database write.
+The match settings are pilot defaults. Measure false identifications and failures to identify on your camera and roster before using attendance records for decisions. Feedback after each scan depends on camera quality, frame capture, model inference, search, and the database write.
 
 ## Deploy
 

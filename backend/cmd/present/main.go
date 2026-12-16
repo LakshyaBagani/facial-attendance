@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"present/internal/database"
 	"present/internal/faces"
@@ -48,10 +50,18 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	zone, err := time.LoadLocation(setting("BUSINESS_TIMEZONE", "Asia/Kolkata"))
+	if err != nil || zone == time.Local {
+		return errors.New("BUSINESS_TIMEZONE must be a time zone name such as Asia/Kolkata")
+	}
+	currency := setting("CURRENCY", "INR")
+	if !regexp.MustCompile(`^[A-Z]{3}$`).MatchString(currency) {
+		return errors.New("CURRENCY must be a three-letter code such as INR")
+	}
 	origin := strings.TrimRight(setting("APP_ORIGIN", "http://localhost:3000"), "/")
 	startup, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelStartup()
-	db, err := database.Open(startup, os.Getenv("DATABASE_URL"))
+	db, err := database.Open(startup, os.Getenv("DATABASE_URL"), zone)
 	if err != nil {
 		return err
 	}
@@ -72,6 +82,7 @@ func run() error {
 		Handler: server.New(db, engine, server.Config{
 			AdminUsername: username, AdminPassword: os.Getenv("ADMIN_PASSWORD"), Origin: origin,
 			SecureCookie: strings.HasPrefix(origin, "https://"), Threshold: threshold, Margin: margin,
+			Zone: zone, Currency: currency,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

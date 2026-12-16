@@ -28,6 +28,8 @@ import (
 const (
 	cookieName     = "present_session"
 	accessLifetime = 12 * time.Hour
+	// A kiosk opened before the first check-in has to still work for the last check-out.
+	kioskLifetime = 24 * time.Hour
 )
 
 type Embedder interface {
@@ -41,6 +43,8 @@ type Config struct {
 	SecureCookie  bool
 	Threshold     float64
 	Margin        float64
+	Zone          *time.Location
+	Currency      string
 }
 
 type Server struct {
@@ -62,21 +66,31 @@ func New(db *database.Store, engine Embedder, config Config) http.Handler {
 	mux.HandleFunc("GET /api/access", srv.access)
 	mux.HandleFunc("POST /api/access/login", srv.login)
 	mux.HandleFunc("POST /api/access/logout", srv.logout)
-	mux.HandleFunc("POST /api/access/kiosk", srv.staff(srv.launchKiosk))
+	mux.HandleFunc("POST /api/access/kiosk", srv.staff(srv.openKiosk))
 
+	mux.HandleFunc("GET /api/settings", srv.staff(srv.settings))
 	mux.HandleFunc("GET /api/people", srv.staff(srv.people))
-	mux.HandleFunc("POST /api/people", srv.staff(srv.enroll))
-	mux.HandleFunc("POST /api/people/manual", srv.staff(srv.addPerson))
+	mux.HandleFunc("POST /api/people", srv.staff(srv.createPerson))
+	mux.HandleFunc("PUT /api/people/{id}", srv.staff(srv.updatePerson))
+	mux.HandleFunc("DELETE /api/people/{id}", srv.staff(srv.deletePerson))
+	mux.HandleFunc("POST /api/people/{id}/restore", srv.staff(srv.restorePerson))
+	mux.HandleFunc("POST /api/people/{id}/face", srv.staff(srv.setFace))
 	mux.HandleFunc("DELETE /api/people/{id}/biometrics", srv.staff(srv.unenroll))
 	mux.HandleFunc("GET /api/sessions", srv.staff(srv.sessions))
 	mux.HandleFunc("POST /api/sessions", srv.staff(srv.startSession))
 	mux.HandleFunc("GET /api/sessions/{id}", srv.staff(srv.report))
 	mux.HandleFunc("POST /api/sessions/{id}/close", srv.staff(srv.closeSession))
-	mux.HandleFunc("POST /api/sessions/{id}/corrections", srv.staff(srv.correct))
+	mux.HandleFunc("DELETE /api/sessions/{id}", srv.staff(srv.deleteSession))
+	mux.HandleFunc("PUT /api/sessions/{id}/people/{person}", srv.staff(srv.editShift))
 	mux.HandleFunc("GET /api/sessions/{id}/csv", srv.staff(srv.exportCSV))
 
-	mux.HandleFunc("GET /api/kiosk/session", srv.kiosk(srv.kioskSession))
-	mux.HandleFunc("POST /api/kiosk/scan", srv.kiosk(srv.scan))
+	mux.HandleFunc("GET /api/months/{month}", srv.staff(srv.month))
+	mux.HandleFunc("PUT /api/months/{month}", srv.staff(srv.setWorkingDays))
+	mux.HandleFunc("POST /api/months/{month}/payments", srv.staff(srv.pay))
+	mux.HandleFunc("DELETE /api/payments/{id}", srv.staff(srv.undoPayment))
+
+	mux.HandleFunc("GET /api/kiosk/session", srv.staff(srv.kioskSession))
+	mux.HandleFunc("POST /api/kiosk/scan", srv.staff(srv.scan))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -147,7 +161,6 @@ func token(r *http.Request) []byte {
 func (s *Server) issue(w http.ResponseWriter, r *http.Request, role string) error {
 	value := ""
 	expires := time.Now().Add(accessLifetime)
-	maxAge := int(accessLifetime / time.Second)
 	var next []byte
 	if role != "" {
 		random := make([]byte, 32)
@@ -158,17 +171,24 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, role string) erro
 		hash := sha256.Sum256(random)
 		next = hash[:]
 	} else {
-		maxAge = -1
 		expires = time.Unix(0, 0)
 	}
 	if err := s.db.ChangeAccess(r.Context(), token(r), next, role, expires); err != nil {
 		return err
 	}
+	s.setCookie(w, value, expires)
+	return nil
+}
+
+func (s *Server) setCookie(w http.ResponseWriter, value string, expires time.Time) {
+	maxAge := int(time.Until(expires) / time.Second)
+	if maxAge <= 0 {
+		maxAge = -1
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: value, Path: "/", Expires: expires, MaxAge: maxAge,
 		HttpOnly: true, Secure: s.config.SecureCookie, SameSite: http.SameSiteStrictMode,
 	})
-	return nil
 }
 
 func (s *Server) access(w http.ResponseWriter, r *http.Request) {
@@ -215,7 +235,9 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) launchKiosk(w http.ResponseWriter, r *http.Request) {
+// openKiosk keeps the admin signed in, so Back on the kiosk returns to the dashboard.
+// It renews the same login instead of replacing it, so requests already on their way still work.
+func (s *Server) openKiosk(w http.ResponseWriter, r *http.Request) {
 	active, err := s.db.OpenSession(r.Context())
 	if err != nil {
 		internal(w, err)
@@ -225,14 +247,21 @@ func (s *Server) launchKiosk(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "Start a session before opening the kiosk.")
 		return
 	}
-	if err := s.issue(w, r, "kiosk"); err != nil {
+	cookie, err := r.Cookie(cookieName)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, "Sign in to continue.")
+		return
+	}
+	expires := time.Now().Add(kioskLifetime)
+	if err := s.db.ExtendAccess(r.Context(), token(r), expires); err != nil {
 		internal(w, err)
 		return
 	}
+	s.setCookie(w, cookie.Value, expires)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) protect(allowed string, next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) staff(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		role, err := s.db.Role(r.Context(), token(r))
 		if err != nil {
@@ -243,134 +272,28 @@ func (s *Server) protect(allowed string, next http.HandlerFunc) http.HandlerFunc
 			fail(w, http.StatusUnauthorized, "Sign in to continue.")
 			return
 		}
-		if role != allowed {
-			fail(w, http.StatusForbidden, "This action requires "+allowed+" access.")
+		// Kiosks opened by an older version hold a kiosk-only login until it expires.
+		if role != "staff" {
+			fail(w, http.StatusForbidden, "Sign in as admin to continue.")
 			return
 		}
 		next(w, r)
 	}
 }
-func (s *Server) staff(next http.HandlerFunc) http.HandlerFunc { return s.protect("staff", next) }
-func (s *Server) kiosk(next http.HandlerFunc) http.HandlerFunc { return s.protect("kiosk", next) }
 
 func validText(value string, max int) bool {
 	return value != "" && utf8.RuneCountInString(value) <= max
 }
 
-func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) { return pathNumber(w, r, "id") }
+
+func pathNumber(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue(name), 10, 64)
 	if err != nil || id < 1 {
 		fail(w, http.StatusBadRequest, "Invalid ID.")
 		return 0, false
 	}
 	return id, true
-}
-
-func (s *Server) people(w http.ResponseWriter, r *http.Request) {
-	people, err := s.db.People(r.Context())
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	respond(w, 200, people)
-}
-
-func (s *Server) addPerson(w http.ResponseWriter, r *http.Request) {
-	var input struct{ Name, Reference string }
-	if !bodyJSON(w, r, 4096, &input) {
-		return
-	}
-	name, reference := strings.TrimSpace(input.Name), strings.ToUpper(strings.TrimSpace(input.Reference))
-	if !validText(name, 100) || !validText(reference, 60) {
-		fail(w, http.StatusBadRequest, "Enter a name and an ID.")
-		return
-	}
-	person, err := s.db.AddPerson(r.Context(), name, reference)
-	if errors.Is(err, database.ErrDuplicate) {
-		fail(w, http.StatusConflict, "That ID already belongs to a person.")
-	} else if err != nil {
-		internal(w, err)
-	} else {
-		respond(w, http.StatusCreated, person)
-	}
-}
-
-func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 3*faces.FrameLimit+(64<<10))
-	if err := r.ParseMultipartForm(3*faces.FrameLimit + (64 << 10)); err != nil {
-		fail(w, http.StatusBadRequest, "Send three JPEG or PNG samples under 2 MB each.")
-		return
-	}
-	defer r.MultipartForm.RemoveAll()
-	name := strings.TrimSpace(r.PostFormValue("name"))
-	reference := strings.ToUpper(strings.TrimSpace(r.PostFormValue("reference")))
-	files := r.MultipartForm.File["samples"]
-	if !validText(name, 100) || !validText(reference, 60) || len(files) != 3 {
-		fail(w, http.StatusBadRequest, "Enter a name, an ID, and three clear face samples.")
-		return
-	}
-	if r.PostFormValue("consent") != "yes" {
-		fail(w, http.StatusBadRequest, "Confirm the person agreed to facial enrollment.")
-		return
-	}
-
-	embeddings := make([][]float32, 0, 3)
-	for i, sample := range files {
-		if sample.Size < 1 || sample.Size > faces.FrameLimit {
-			fail(w, http.StatusBadRequest, fmt.Sprintf("Sample %d must be a non-empty image under 2 MB.", i+1))
-			return
-		}
-		file, err := sample.Open()
-		if err != nil {
-			internal(w, err)
-			return
-		}
-		data, err := io.ReadAll(io.LimitReader(file, faces.FrameLimit+1))
-		file.Close()
-		if err != nil {
-			internal(w, err)
-			return
-		}
-		embedded, err := s.engine.Embed(r.Context(), data, true)
-		if err != nil {
-			if faceStatus(err) == "" {
-				internal(w, err)
-			} else {
-				fail(w, http.StatusUnprocessableEntity, fmt.Sprintf("Sample %d: %s.", i+1, err))
-			}
-			return
-		}
-		for _, previous := range embeddings {
-			if faces.Cosine(previous, embedded) < s.config.Threshold {
-				fail(w, http.StatusUnprocessableEntity, "The samples need to show the same person. Capture them again.")
-				return
-			}
-		}
-		embeddings = append(embeddings, embedded)
-	}
-	person, err := s.db.Enroll(r.Context(), name, reference, faces.Model, embeddings)
-	if errors.Is(err, database.ErrDuplicate) {
-		fail(w, http.StatusConflict, "That ID is already enrolled.")
-	} else if err != nil {
-		internal(w, err)
-	} else {
-		respond(w, http.StatusCreated, person)
-	}
-}
-
-func (s *Server) unenroll(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(w, r)
-	if !ok {
-		return
-	}
-	err := s.db.Unenroll(r.Context(), id)
-	if errors.Is(err, database.ErrNotFound) {
-		fail(w, http.StatusNotFound, "This person has no active enrollment.")
-	} else if err != nil {
-		internal(w, err)
-	} else {
-		w.WriteHeader(http.StatusNoContent)
-	}
 }
 
 func (s *Server) sessions(w http.ResponseWriter, r *http.Request) {
@@ -424,52 +347,6 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) closeSession(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(w, r)
-	if !ok {
-		return
-	}
-	err := s.db.CloseSession(r.Context(), id)
-	if errors.Is(err, database.ErrNotFound) {
-		fail(w, http.StatusNotFound, "This session is no longer open.")
-	} else if err != nil {
-		internal(w, err)
-	} else {
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
-
-func (s *Server) correct(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(w, r)
-	if !ok {
-		return
-	}
-	var input struct {
-		PersonID int64
-		Present  *bool
-		Reason   string
-	}
-	if !bodyJSON(w, r, 8192, &input) {
-		return
-	}
-	input.Reason = strings.TrimSpace(input.Reason)
-	if input.PersonID < 1 || input.Present == nil || !validText(input.Reason, 300) {
-		fail(w, http.StatusBadRequest, "A person, attendance status, and reason are required.")
-		return
-	}
-	err := s.db.Correct(r.Context(), id, input.PersonID, *input.Present, input.Reason)
-	switch {
-	case errors.Is(err, database.ErrNotFound):
-		fail(w, http.StatusNotFound, "This person is outside the session roster.")
-	case errors.Is(err, database.ErrUnchanged):
-		fail(w, http.StatusConflict, "Attendance already has this status.")
-	case err != nil:
-		internal(w, err)
-	default:
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
-
 func spreadsheetText(value string) string {
 	if strings.HasPrefix(value, "\t") || strings.HasPrefix(value, "\r") || strings.HasPrefix(value, "\n") ||
 		strings.HasPrefix(strings.TrimSpace(value), "=") || strings.HasPrefix(strings.TrimSpace(value), "+") ||
@@ -496,15 +373,18 @@ func (s *Server) exportCSV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=attendance-%d.csv", id))
 	csvWriter := csv.NewWriter(w)
-	csvWriter.Write([]string{"session", "id", "name", "status", "method", "check_in_utc"})
+	csvWriter.Write([]string{"session", "id", "name", "status", "method", "check_in_utc", "check_out_utc", "break_minutes", "worked_minutes"})
 	for _, row := range report.Rows {
-		status, method, at := "pending", "", ""
+		status, method, at, out, rest, worked := "pending", "", "", "", "", ""
 		if row.MarkedAt != nil && row.Method != nil {
 			status, method, at = "present", *row.Method, row.MarkedAt.UTC().Format(time.RFC3339)
+			if row.CheckedOutAt != nil {
+				out, rest, worked = row.CheckedOutAt.UTC().Format(time.RFC3339), strconv.Itoa(row.BreakMinutes), strconv.Itoa(row.WorkedMinutes)
+			}
 		} else if report.Session.ClosedAt != nil {
 			status = "absent"
 		}
-		csvWriter.Write([]string{spreadsheetText(report.Session.Name), spreadsheetText(row.Reference), spreadsheetText(row.Name), status, method, at})
+		csvWriter.Write([]string{spreadsheetText(report.Session.Name), spreadsheetText(row.Reference), spreadsheetText(row.Name), status, method, at, out, rest, worked})
 	}
 	csvWriter.Flush()
 	if err := csvWriter.Error(); err != nil {
@@ -532,6 +412,11 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "An active session ID is required.")
 		return
 	}
+	action := r.URL.Query().Get("action")
+	if !slices.Contains([]string{database.ActionIn, database.ActionBreakStart, database.ActionBreakEnd, database.ActionOut}, action) {
+		fail(w, http.StatusBadRequest, "Choose check in, start break, end break, or check out.")
+		return
+	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, faces.FrameLimit))
 	if err != nil {
 		fail(w, http.StatusBadRequest, "Camera frame could not be read.")
@@ -546,7 +431,7 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	scan, err := s.db.CheckIn(r.Context(), id, faces.Model, embed, s.config.Threshold, s.config.Margin)
+	scan, err := s.db.Scan(r.Context(), id, action, faces.Model, embed, s.config.Threshold, s.config.Margin)
 	if err != nil {
 		internal(w, err)
 		return

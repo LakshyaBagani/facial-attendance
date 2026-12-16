@@ -2,6 +2,40 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+export type Facing = "user" | "environment";
+
+function open(facingMode: ConstrainDOMString) {
+  return navigator.mediaDevices.getUserMedia({
+    video: { facingMode, width: { ideal: 960 }, height: { ideal: 720 } },
+    audio: false,
+  });
+}
+
+/** Phones run one camera at a time, so this opens the other camera just long enough to ask for it. */
+async function askFor(facing: Facing) {
+  try {
+    const media = await open({ exact: facing });
+    media.getTracks().forEach(track => track.stop());
+    return true;
+  } catch {
+    // The device has no such camera, or access was denied. The main camera request reports a denial.
+    return false;
+  }
+}
+
+/** A phone can need a moment to release one camera before it opens another. */
+async function openWhenFree(facing: Facing) {
+  try {
+    return await open({ ideal: facing });
+  } catch (error) {
+    if (!(error instanceof DOMException) || !["NotReadableError", "AbortError"].includes(error.name)) throw error;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    return open({ ideal: facing });
+  }
+}
+
+const opposite = (facing: Facing): Facing => facing === "user" ? "environment" : "user";
+
 export function useCamera() {
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -9,6 +43,9 @@ export function useCamera() {
   const [active, setActive] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
+  const [facing, setFacing] = useState<Facing>("user");
+  const [hasBoth, setHasBoth] = useState(false);
+  const asked = useRef(false);
 
   const disconnect = useCallback(() => {
     revision.current++;
@@ -25,7 +62,7 @@ export function useCamera() {
 
   useEffect(() => disconnect, [disconnect]);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (next: Facing = facing) => {
     if (stream.current) return;
     const request = ++revision.current;
     setStarting(true);
@@ -34,15 +71,19 @@ export function useCamera() {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Camera access requires localhost or HTTPS.");
       }
-      const media = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 960 }, height: { ideal: 720 } },
-        audio: false,
-      });
+      if (!asked.current) {
+        const both = await askFor(opposite(next));
+        if (revision.current !== request) return;
+        asked.current = true;
+        setHasBoth(both);
+      }
+      const media = await openWhenFree(next);
       if (revision.current !== request || !video.current) {
         media.getTracks().forEach(track => track.stop());
         return;
       }
       stream.current = media;
+      setFacing(next);
       video.current.srcObject = media;
       media.getVideoTracks()[0]?.addEventListener("ended", () => {
         if (revision.current !== request) return;
@@ -54,6 +95,7 @@ export function useCamera() {
     } catch (error) {
       if (revision.current !== request) return;
       stop();
+      asked.current = false;
       if (error instanceof DOMException && error.name === "NotAllowedError") {
         setError("Camera access was denied. Allow it in your browser and try again.");
       } else if (error instanceof DOMException && error.name === "NotFoundError") {
@@ -66,9 +108,14 @@ export function useCamera() {
     } finally {
       if (revision.current === request) setStarting(false);
     }
-  }, [stop]);
+  }, [facing, stop]);
 
-  return { video, active, starting, error, start, stop };
+  const flip = useCallback(() => {
+    stop();
+    void start(opposite(facing));
+  }, [facing, start, stop]);
+
+  return { video, active, starting, error, facing, hasBoth, start, stop, flip };
 }
 
 export function capture(video: HTMLVideoElement | null, canvas: HTMLCanvasElement) {

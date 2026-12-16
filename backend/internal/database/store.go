@@ -10,7 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pgvector/pgvector-go"
+
+	"present/internal/payroll"
 )
 
 //go:embed schema.sql
@@ -22,16 +23,38 @@ var (
 	ErrSessionOpen = errors.New("a session is already open")
 	ErrRoster      = errors.New("select active people for the roster")
 	ErrUnchanged   = errors.New("attendance already has this status")
+	ErrDeleted     = errors.New("reference belongs to a deleted person")
+	ErrOnShift     = errors.New("person is checked in to the open session")
+	ErrNoCheckout  = errors.New("a closed session needs a check-out time")
+	ErrPaid        = errors.New("a payment is recorded for this month")
+	ErrStale       = errors.New("the calculated salary changed")
+	ErrNoPay       = errors.New("person has no salary details")
 )
 
 type Store struct {
 	pool *pgxpool.Pool
+	zone *time.Location
+}
+
+// Details are the employee fields staff can edit. PayType is empty until a salary is set.
+type Details struct {
+	Reference        string `json:"reference"`
+	Name             string `json:"name"`
+	Phone            string `json:"phone"`
+	Email            string `json:"email"`
+	JobTitle         string `json:"jobTitle"`
+	JoinedOn         string `json:"joinedOn"`
+	Address          string `json:"address"`
+	EmergencyContact string `json:"emergencyContact"`
+	PayType          string `json:"payType"`
+	PayRate          int64  `json:"payRate"`
+	OvertimeRate     int64  `json:"overtimeRate"`
+	MinutesPerDay    int    `json:"minutesPerDay"`
 }
 
 type Person struct {
-	ID          int64     `json:"id"`
-	Reference   string    `json:"reference"`
-	Name        string    `json:"name"`
+	ID int64 `json:"id"`
+	Details
 	Active      bool      `json:"active"`
 	FaceEnabled bool      `json:"faceEnabled"`
 	EnrolledAt  time.Time `json:"enrolledAt"`
@@ -47,17 +70,23 @@ type Session struct {
 }
 
 type AttendanceRow struct {
-	PersonID  int64      `json:"personId"`
-	Reference string     `json:"reference"`
-	Name      string     `json:"name"`
-	MarkedAt  *time.Time `json:"markedAt"`
-	Method    *string    `json:"method"`
+	PersonID       int64              `json:"personId"`
+	Reference      string             `json:"reference"`
+	Name           string             `json:"name"`
+	MarkedAt       *time.Time         `json:"markedAt"`
+	Method         *string            `json:"method"`
+	CheckedOutAt   *time.Time         `json:"checkedOutAt"`
+	CheckoutMethod *string            `json:"checkoutMethod"`
+	Breaks         []payroll.Interval `json:"breaks"`
+	WorkedMinutes  int                `json:"workedMinutes"`
+	BreakMinutes   int                `json:"breakMinutes"`
 }
 
 type AuditRow struct {
 	Name       string    `json:"name"`
 	Action     string    `json:"action"`
 	Reason     string    `json:"reason"`
+	Detail     string    `json:"detail"`
 	RecordedAt time.Time `json:"recordedAt"`
 }
 
@@ -67,13 +96,8 @@ type Report struct {
 	Audit   []AuditRow      `json:"audit"`
 }
 
-type Scan struct {
-	Status   string     `json:"status"`
-	Name     string     `json:"name,omitempty"`
-	MarkedAt *time.Time `json:"markedAt,omitempty"`
-}
-
-func Open(ctx context.Context, url string) (*Store, error) {
+// Open connects and applies the schema. zone decides which calendar day and month a shift belongs to.
+func Open(ctx context.Context, url string, zone *time.Location) (*Store, error) {
 	config, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse database config: %w", err)
@@ -100,95 +124,11 @@ func Open(ctx context.Context, url string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("initialize schema (PostgreSQL needs pgvector): %w", err)
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, zone: zone}, nil
 }
 
 func (s *Store) Close()                         { s.pool.Close() }
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
-
-func (s *Store) People(ctx context.Context) ([]Person, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, reference, name, active, face_enabled, enrolled_at
-        FROM people ORDER BY active DESC, lower(name), id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	people := []Person{}
-	for rows.Next() {
-		var p Person
-		if err := rows.Scan(&p.ID, &p.Reference, &p.Name, &p.Active, &p.FaceEnabled, &p.EnrolledAt); err != nil {
-			return nil, err
-		}
-		people = append(people, p)
-	}
-	return people, rows.Err()
-}
-
-func (s *Store) Enroll(ctx context.Context, name, reference, model string, embeddings [][]float32) (Person, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Person{}, err
-	}
-	defer tx.Rollback(ctx)
-
-	var p Person
-	err = tx.QueryRow(ctx, `INSERT INTO people (name, reference, face_enabled) VALUES ($1, $2, true)
-        ON CONFLICT (reference) DO UPDATE
-        SET name = EXCLUDED.name, active = true, face_enabled = true, enrolled_at = now(),
-            enrollment_version = people.enrollment_version + 1
-        WHERE NOT people.active OR NOT people.face_enabled
-        RETURNING id, reference, name, active, enrolled_at`, name, reference).
-		Scan(&p.ID, &p.Reference, &p.Name, &p.Active, &p.EnrolledAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return p, ErrDuplicate
-	}
-	if err != nil {
-		return p, err
-	}
-	for i, embedding := range embeddings {
-		_, err := tx.Exec(ctx, `INSERT INTO face_templates (person_id, sample, model, embedding)
-            VALUES ($1, $2, $3, $4::text::vector)`, p.ID, i+1, model, pgvector.NewVector(embedding).String())
-		if err != nil {
-			return p, err
-		}
-	}
-	p.FaceEnabled = true
-	return p, tx.Commit(ctx)
-}
-
-func (s *Store) AddPerson(ctx context.Context, name, reference string) (Person, error) {
-	var p Person
-	err := s.pool.QueryRow(ctx, `INSERT INTO people (name, reference) VALUES ($1, $2)
-		ON CONFLICT (reference) DO UPDATE
-		SET name = EXCLUDED.name, active = true, enrolled_at = now(), enrollment_version = people.enrollment_version + 1
-		WHERE NOT people.active
-		RETURNING id, reference, name, active, enrolled_at`, name, reference).
-		Scan(&p.ID, &p.Reference, &p.Name, &p.Active, &p.EnrolledAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return p, ErrDuplicate
-	}
-	return p, err
-}
-
-func (s *Store) Unenroll(ctx context.Context, id int64) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `UPDATE people SET face_enabled = false, enrollment_version = enrollment_version + 1
-		WHERE id = $1 AND active AND face_enabled`, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	if _, err := tx.Exec(ctx, "DELETE FROM face_templates WHERE person_id = $1", id); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
 
 const sessionSummary = `SELECT s.id, s.name, s.started_at, s.closed_at,
     (SELECT count(*) FROM session_roster r WHERE r.session_id = s.id),
@@ -249,12 +189,69 @@ func (s *Store) CreateSession(ctx context.Context, name string, ids []int64) (Se
 	return session, tx.Commit(ctx)
 }
 
-func (s *Store) CloseSession(ctx context.Context, id int64) error {
-	tag, err := s.pool.Exec(ctx, "UPDATE sessions SET closed_at = clock_timestamp() WHERE id = $1 AND closed_at IS NULL", id)
-	if err == nil && tag.RowsAffected() == 0 {
+// CloseSession ends the session and checks out everyone still in at the given time, or at their last scan if that is later.
+func (s *Store) CloseSession(ctx context.Context, id int64, checkout time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// Scans hold a share lock on the session, so this waits for any in progress.
+	tag, err := tx.Exec(ctx, "UPDATE sessions SET closed_at = clock_timestamp() WHERE id = $1 AND closed_at IS NULL", id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return err
+	_, err = tx.Exec(ctx, `UPDATE attendance a SET checkout_method = 'session_close',
+        checked_out_at = GREATEST($2, a.marked_at, (SELECT max(GREATEST(b.started_at, b.ended_at)) FROM breaks b
+            WHERE b.session_id = a.session_id AND b.person_id = a.person_id))
+        WHERE a.session_id = $1 AND a.voided_at IS NULL AND a.checked_out_at IS NULL`, id, checkout)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE breaks b SET ended_at = a.checked_out_at FROM attendance a
+        WHERE b.session_id = $1 AND b.ended_at IS NULL AND a.session_id = b.session_id
+        AND a.person_id = b.person_id AND a.checked_out_at IS NOT NULL`, id)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DeleteSession removes a closed session with its attendance. Sessions that a recorded payment relies on stay.
+func (s *Store) DeleteSession(ctx context.Context, id int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var closed, paid bool
+	err = tx.QueryRow(ctx, `SELECT s.closed_at IS NOT NULL, EXISTS (
+            SELECT 1 FROM attendance a JOIN payments p ON p.person_id = a.person_id
+                AND p.month = date_trunc('month', a.marked_at AT TIME ZONE $2)::date
+            WHERE a.session_id = s.id AND a.voided_at IS NULL)
+        FROM sessions s WHERE s.id = $1 FOR UPDATE OF s`, id, s.zone.String()).Scan(&closed, &paid)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return err
+	case !closed:
+		return ErrSessionOpen
+	case paid:
+		return ErrPaid
+	}
+	for _, table := range []string{"attendance_audit", "breaks", "attendance", "session_roster"} {
+		if _, err := tx.Exec(ctx, "DELETE FROM "+table+" WHERE session_id = $1", id); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM sessions WHERE id = $1", id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) OpenSession(ctx context.Context) (*Session, error) {
@@ -276,7 +273,12 @@ func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
 		return Report{}, err
 	}
 	report := Report{Session: session, Rows: []AttendanceRow{}, Audit: []AuditRow{}}
-	rows, err := tx.Query(ctx, `SELECT p.id, p.reference, p.name, a.marked_at, a.method
+	breaks, err := readBreaks(ctx, tx, "WHERE b.session_id = $1", id)
+	if err != nil {
+		return Report{}, err
+	}
+	now := time.Now()
+	rows, err := tx.Query(ctx, `SELECT p.id, p.reference, p.name, a.marked_at, a.method, a.checked_out_at, a.checkout_method
         FROM session_roster r JOIN people p ON p.id = r.person_id
         LEFT JOIN attendance a ON a.session_id = r.session_id AND a.person_id = r.person_id AND a.voided_at IS NULL
         WHERE r.session_id = $1 ORDER BY a.marked_at DESC NULLS LAST, lower(p.name), p.id`, id)
@@ -285,9 +287,19 @@ func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
 	}
 	for rows.Next() {
 		var row AttendanceRow
-		if err := rows.Scan(&row.PersonID, &row.Reference, &row.Name, &row.MarkedAt, &row.Method); err != nil {
+		if err := rows.Scan(&row.PersonID, &row.Reference, &row.Name, &row.MarkedAt, &row.Method,
+			&row.CheckedOutAt, &row.CheckoutMethod); err != nil {
 			rows.Close()
 			return Report{}, err
+		}
+		row.Breaks = []payroll.Interval{}
+		if row.MarkedAt != nil {
+			row.Breaks = append(row.Breaks, breaks[shiftKey{id, row.PersonID}]...)
+			if row.CheckedOutAt != nil {
+				row.WorkedMinutes, row.BreakMinutes = payroll.Minutes(*row.MarkedAt, *row.CheckedOutAt, row.Breaks)
+			} else if session.ClosedAt == nil {
+				row.WorkedMinutes, row.BreakMinutes = payroll.Minutes(*row.MarkedAt, now, row.Breaks)
+			}
 		}
 		report.Rows = append(report.Rows, row)
 	}
@@ -295,7 +307,7 @@ func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
 		return Report{}, err
 	}
 
-	audit, err := tx.Query(ctx, `SELECT p.name, a.action, a.reason, a.recorded_at
+	audit, err := tx.Query(ctx, `SELECT p.name, a.action, a.reason, a.detail, a.recorded_at
         FROM attendance_audit a JOIN people p ON p.id = a.person_id
         WHERE a.session_id = $1 ORDER BY a.id DESC`, id)
 	if err != nil {
@@ -303,7 +315,7 @@ func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
 	}
 	for audit.Next() {
 		var row AuditRow
-		if err := audit.Scan(&row.Name, &row.Action, &row.Reason, &row.RecordedAt); err != nil {
+		if err := audit.Scan(&row.Name, &row.Action, &row.Reason, &row.Detail, &row.RecordedAt); err != nil {
 			audit.Close()
 			return Report{}, err
 		}
@@ -313,45 +325,4 @@ func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
 		return Report{}, err
 	}
 	return report, tx.Commit(ctx)
-}
-
-func (s *Store) Correct(ctx context.Context, sessionID, personID int64, present bool, reason string) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	var member int64
-	err = tx.QueryRow(ctx, `SELECT person_id FROM session_roster WHERE session_id = $1 AND person_id = $2`,
-		sessionID, personID).Scan(&member)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	var tag pgconn.CommandTag
-	action := "void"
-	if present {
-		action = "mark"
-		tag, err = tx.Exec(ctx, `INSERT INTO attendance (session_id, person_id, method)
-            VALUES ($1, $2, 'staff') ON CONFLICT (session_id, person_id) DO UPDATE
-            SET marked_at = clock_timestamp(), method = 'staff', voided_at = NULL
-            WHERE attendance.voided_at IS NOT NULL`, sessionID, personID)
-	} else {
-		tag, err = tx.Exec(ctx, `UPDATE attendance SET voided_at = clock_timestamp()
-            WHERE session_id = $1 AND person_id = $2 AND voided_at IS NULL`, sessionID, personID)
-	}
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrUnchanged
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO attendance_audit (session_id, person_id, action, reason)
-        VALUES ($1, $2, $3, $4)`, sessionID, personID, action, reason)
-	if err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
 }

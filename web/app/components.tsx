@@ -1,8 +1,8 @@
 "use client";
 
-import { AlertCircle, ArrowRight, ScanFace, X } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, explain, json } from "./api";
+import { AlertCircle, ArrowRight, ChevronLeft, ChevronRight, ScanFace, X } from "lucide-react";
+import { useEffect, useId, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
+import { api, currentMonth, explain, formatMonth, json, shiftMonth } from "./api";
 
 export function Brand() {
   return <span className="brand"><span className="brand-mark"><ScanFace size={22} strokeWidth={2.1} /></span>Present<span className="brand-period">.</span></span>;
@@ -63,14 +63,14 @@ export function SignIn({ onSignIn }: { onSignIn: () => void }) {
   </main>;
 }
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Modal({ title, wide, onClose, children }: { title: string; wide?: boolean; onClose: () => void; children: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const heading = useId();
   useEffect(() => {
     dialog.current?.showModal();
   }, []);
 
-  return <dialog ref={dialog} className="modal" aria-labelledby={heading} onCancel={event => {
+  return <dialog ref={dialog} className={"modal" + (wide ? " wide" : "")} aria-labelledby={heading} onCancel={event => {
     event.preventDefault();
     onClose();
   }}>
@@ -84,4 +84,26 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
 export function Initials({ name }: { name: string }) {
   const initials = name.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase();
   return <span className="avatar" aria-hidden="true">{initials}</span>;
+}
+
+/** Browsers change a focused type="number" field on scroll and arrow keys, which can silently alter a salary. This only takes typing. */
+export function NumberInput({ whole, ...props }: { whole?: boolean } & Omit<ComponentProps<"input">, "type" | "inputMode" | "pattern" | "title">) {
+  return <input {...props} type="text" autoComplete="off" inputMode={whole ? "numeric" : "decimal"}
+    pattern={whole ? "[0-9]+" : "[0-9]+([.][0-9]{1,2})?"} title={whole ? "Enter a whole number, such as 26" : "Enter a number without commas, such as 50000 or 499.50"} />;
+}
+
+export function Stat({ title, value, children }: { title: string; value: number | string; children: ReactNode }) {
+  return <div className="stat-card"><span className="stat-icon">{children}</span><span className="stat-label">{title}</span><strong>{value}</strong></div>;
+}
+
+export function Empty({ title, text, icon }: { title: string; text: string; icon: ReactNode }) {
+  return <div className="empty"><div className="empty-icon">{icon}</div><strong>{title}</strong><p>{text}</p></div>;
+}
+
+export function MonthPicker({ month, onChange }: { month: string; onChange: (month: string) => void }) {
+  return <div className="month-picker">
+    <button className="icon-button" onClick={() => onChange(shiftMonth(month, -1))} aria-label="Previous month"><ChevronLeft size={18} /></button>
+    <strong aria-live="polite">{formatMonth(month)}</strong>
+    <button className="icon-button" onClick={() => onChange(shiftMonth(month, 1))} disabled={month >= currentMonth()} aria-label="Next month"><ChevronRight size={18} /></button>
+  </div>;
 }
